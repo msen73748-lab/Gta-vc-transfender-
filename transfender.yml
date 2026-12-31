@@ -1,0 +1,32 @@
+name: Build VCTranfender
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test
+        run: g++ -std=c++17 tests/test.cpp -o /tmp/test && /tmp/test
+      - name: Prepare
+        run: |
+          git clone --depth 1 https://github.com/RusJJ/AndroidModLoader.git /tmp/aml
+          mkdir -p jni
+          cp src/* jni/
+          cp -r /tmp/aml/mod jni/
+          cat > jni/Android.mk <<'MK'
+          LOCAL_PATH := $(call my-dir)
+          include $(CLEAR_VARS)
+          LOCAL_MODULE := VCTranfender
+          LOCAL_SRC_FILES := main.cpp $(patsubst $(LOCAL_PATH)/%,%,$(wildcard $(LOCAL_PATH)/mod/logger.cpp $(LOCAL_PATH)/mod/interface.cpp))
+          LOCAL_C_INCLUDES := $(LOCAL_PATH)
+          LOCAL_CPPFLAGS := -std=c++17 -O2 -mfloat-abi=softfp
+          LOCAL_LDLIBS := -llog
+          include $(BUILD_SHARED_LIBRARY)
+          MK
+          printf 'APP_ABI := armeabi-v7a\nAPP_PLATFORM := android-21\nAPP_STL := c++_static\n' > jni/Application.mk
+      - name: Build
+        run: $ANDROID_NDK_LATEST_HOME/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VCTranfender
+          path: libs/armeabi-v7a/libVCTranfender.so
