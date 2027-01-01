@@ -1,4 +1,4 @@
-// VCTranfender 0.4 - choose your car colours at Pay 'n' Spray.
+// VCTranfender 0.6 - choose your car colours at Pay 'n' Spray.
 // GTA: Vice City Android 1.09, 32-bit (armeabi-v7a) only.
 #include <mod/amlmod.h>
 #include <dlfcn.h>
@@ -15,7 +15,7 @@
 
 #include "callsite.h"
 
-MYMOD(net.vctranfender, VCTranfender, 0.4, You)
+MYMOD(net.vctranfender, VCTranfender, 0.6, You)
 
 #define LOGFILE "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtavc/mods/vctranfender_log.txt"
 static void logf_(const char* fmt, ...) {
@@ -40,12 +40,15 @@ static void        (*PlaceMarker)(unsigned, unsigned short, Vec&, float, unsigne
 #include <math.h>
 static void        (*DrawRect)(const Rect&, const Rgba&);
 static const Rgba* colours;          // CVehicleModelInfo::ms_vehicleColourTable
-static const int*  rsGlobal;         // [1] = screen width, [2] = screen height
+static int         (*ScreenW)();
+static int         (*ScreenH)();
+static int         (*FingerPos)(int, int*, int*, float*);
+static int         (*FingerState)(int, int);
 
 template <class T> static T& field(void* o, int off) { return *(T*)((char*)o + off); }
 // Offsets checked against libGTAVC.so 1.09
 const int POS = 0x34, MOVE = 0x74, TURN = 0x80, COLOUR1 = 0x1A4, COLOUR2 = 0x1A5;
-const uint32_t OFF_GARAGE = 0x4E, OFF_RENDER = 0x1B8, OFF_TOUCH0 = 0x194, OFF_TOUCH1 = 0x256, OFF_TOUCH2 = 0x272, OFF_TOUCH3 = 0x28C, OFF_TOUCH4 = 0x2A4;
+const uint32_t OFF_GARAGE = 0x4E, OFF_RENDER = 0x1B8;
 const float MARKER_LIFT = 1.5f;   // metres above the floor: raise or lower the marker here
 const int RESPRAY = 5;                             // garage type (+0)
 const int OPENED = 1, CLOSING = 2, CLOSED = 0, HOLDS_CAR = 4;   // garage state (+1)
@@ -55,7 +58,7 @@ static volatile bool isOpen;
 static void* car;
 static int slot;                                   // 0 = primary, 1 = secondary
 static unsigned char sprayed[2];
-static unsigned lastDraw, openedAt;
+static unsigned openedAt;
 struct Shop { void* garage; bool used; unsigned stillSince; };
 static Shop shops[16];
 
@@ -65,8 +68,8 @@ static unsigned nowMs() {
 }
 
 // ---- layout (shared by drawing and touch) ----
-static float W() { return rsGlobal[1]; }
-static float H() { return rsGlobal[2]; }
+static float W() { return ScreenW(); }
+static float H() { return ScreenH(); }
 static float cellSize() {
     float w = W() * .42f / COLS, h = H() * .66f / ROWS;
     return w < h ? w : h;
@@ -82,8 +85,8 @@ static Rect button(int b) {
         float w = s * COLS / 2 - s * .1f, x = W() * .03f + b * (w + s * .2f);
         return {x, H() * .18f, x + w, H() * .26f};
     }
-    float d = H() * .17f, x = W() - (b == BUY ? 2.4f : 1.25f) * d, y = H() * .77f;
-    return {x, y, x + d, y + d};                         // round buttons, bottom right
+    float d = H() * .17f, x = W() * .5f + (b == BUY ? -1.15f : .15f) * d, y = H() * .77f;
+    return {x, y, x + d, y + d};                         // round buttons, bottom middle
 }
 static bool hit(const Rect& r, int x, int y) { return x >= r.x1 && x <= r.x2 && y >= r.y1 && y <= r.y2; }
 
@@ -123,10 +126,32 @@ static void frame(const Rect& r, float t, const Rgba& c) {
     DrawRect({r.x1 - t, r.y1 - t, r.x2 + t, r.y2 + t}, c);
 }
 
+static void press(int x, int y);
+
+// Reads both fingers every frame. Any change (down, move, up) counts; every action is repeat-safe.
+struct Finger { int x, y, state; };
+static Finger seen[2];
+static Finger lastTap = {-1, -1, 0};
+static void readFingers(bool act) {
+    for (int i = 0; i < 2; i++) {
+        Finger f = {0, 0, FingerState(i, 0)};
+        float pressure = 0;
+        FingerPos(i, &f.x, &f.y, &pressure);
+        bool changed = f.x != seen[i].x || f.y != seen[i].y || f.state != seen[i].state;
+        seen[i] = f;
+        if (!changed || !act || !isOpen) continue;
+        static int lines = 0;
+        if (lines < 100) { lines++; logf_("finger %d x=%d y=%d state=%d", i, f.x, f.y, f.state); }
+        lastTap = f;
+        press(f.x, f.y);
+    }
+}
+
 static void draw() {
     if (!isOpen) return;
     if (FindVehicle() != car) { isOpen = false; return; }   // left or lost the car
-    lastDraw = nowMs();
+    readFingers(nowMs() - openedAt > 400);
+    if (!isOpen) return;
     field<Vec>(car, MOVE) = {0, 0, 0};                      // hold the car still
     field<Vec>(car, TURN) = {0, 0, 0};
 
@@ -162,6 +187,10 @@ static void draw() {
         disc(r, radius * .86f, white);
         disc(r, radius * .76f, {40, 40, 40, 255});
         centred(b == BUY ? "$" : "<", r, radius / 8, white);
+    }
+    if (lastTap.x >= 0) {                                // yellow dot: where the game felt the finger
+        float d = H() * .008f;
+        DrawRect({lastTap.x - d, lastTap.y - d, lastTap.x + d, lastTap.y + d}, {255, 230, 0, 255});
     }
 }
 
@@ -224,24 +253,15 @@ static void hGarageUpdate(void* g) {
     car = v; slot = 0; shop->used = true;
     sprayed[0] = field<unsigned char>(v, COLOUR1);
     sprayed[1] = field<unsigned char>(v, COLOUR2);
-    openedAt = lastDraw = nowMs();
+    openedAt = nowMs();
     isOpen = true;
-    logf_("menu open: screen %dx%d colours %d,%d", rsGlobal[1], rsGlobal[2], sprayed[0], sprayed[1]);
+    lastTap = {-1, -1, 0};
+    readFingers(false);
+    logf_("menu open: screen %dx%d colours %d,%d", ScreenW(), ScreenH(), sprayed[0], sprayed[1]);
 }
 
 static void (*oRender2d)();
 static void hRender2d() { oRender2d(); draw(); }
-
-static void (*oTouch)(int, int, int, int);
-static void hTouch(int type, int finger, int x, int y) {
-    // If the menu is not being drawn (pause screen), leave the game alone.
-    if (isOpen && nowMs() - lastDraw < 500) {
-        logf_("touch type=%d finger=%d x=%d y=%d", type, finger, x, y);
-        if (type == 2 && nowMs() - openedAt > 400) press(x, y);   // 2 = finger down
-        if (type != 1) return;      // releases still reach the game, so no button sticks
-    }
-    oTouch(type, finger, x, y);
-}
 
 template <class T> static bool load(void* lib, T& out, const char* name) {
     out = (T)dlsym(lib, name);
@@ -292,35 +312,32 @@ extern "C" void OnModLoad() {
 #ifdef __arm__
     void* lib = dlopen("libGTAVC.so", RTLD_NOW);   // plain dlsym needs a dlopen handle
     if (!lib) { logf_("libGTAVC.so not found"); return; }
-    void *update, *render, *touch, *updateAll, *idle, *events;
+    void *update, *render, *updateAll, *idle;
     bool ok = true;
     ok &= load(lib, FindVehicle,  "_Z17FindPlayerVehiclev");
     ok &= load(lib, InsideGarage, "_ZN7CGarage19IsPointInsideGarageE7CVector");
     ok &= load(lib, DrawRect,     "_ZN9CSprite2d8DrawRectERK5CRectRK5CRGBA");
     ok &= load(lib, colours,      "_ZN17CVehicleModelInfo21ms_vehicleColourTableE");
-    ok &= load(lib, rsGlobal,     "RsGlobal");
+    ok &= load(lib, ScreenW,      "_Z17OS_ScreenGetWidthv");
+    ok &= load(lib, ScreenH,      "_Z18OS_ScreenGetHeightv");
+    ok &= load(lib, FingerPos,    "_Z25LIB_PointerGetCoordinatesiPiS_Pf");
+    ok &= load(lib, FingerState,  "_Z20LIB_PointerGetButtonii");
     ok &= load(lib, GroundZ,      "_ZN6CWorld21FindGroundZFor3DCoordEfffPb");
     ok &= load(lib, PlaceMarker,  "_ZN10C3dMarkers14PlaceMarkerSetEjtR7CVectorfhhhhtfs");
     ok &= load(lib, update,       "_ZN7CGarage6UpdateEv");
     ok &= load(lib, render,       "_Z13Render2dStuffv");
-    ok &= load(lib, touch,        "_Z14AND_TouchEventiiii");
     ok &= load(lib, updateAll,    "_ZN8CGarages6UpdateEv");
     ok &= load(lib, idle,         "_Z4IdlePv");
-    ok &= load(lib, events,       "_Z13ProcessEventsb");
     if (!ok) return;                 // wrong game version: change nothing
 
     oGarageUpdate = (void (*)(void*))update;
     oRender2d     = (void (*)())render;
-    oTouch        = (void (*)(int, int, int, int))touch;
 
     // Call sites, as offsets inside their calling function (libGTAVC.so 1.09)
-    uint32_t a = (uint32_t)updateAll & ~1u, i = (uint32_t)idle & ~1u, e = (uint32_t)events & ~1u;
+    uint32_t a = (uint32_t)updateAll & ~1u, i = (uint32_t)idle & ~1u;
     const struct { uint32_t site; void* target; void* mine; } calls[] = {
         {a + OFF_GARAGE, update, (void*)hGarageUpdate},
         {i + OFF_RENDER, render, (void*)hRender2d},
-        {e + OFF_TOUCH0, touch,  (void*)hTouch}, {e + OFF_TOUCH1, touch, (void*)hTouch},
-        {e + OFF_TOUCH2, touch,  (void*)hTouch}, {e + OFF_TOUCH3, touch, (void*)hTouch},
-        {e + OFF_TOUCH4, touch,  (void*)hTouch},
     };
     const int N = sizeof(calls) / sizeof(calls[0]);
     uint8_t* page = nearPage(calls[0].site);
@@ -334,6 +351,6 @@ extern "C" void OnModLoad() {
         memcpy((void*)patches[n].site, patches[n].code, 4);
         __builtin___clear_cache((char*)patches[n].site, (char*)patches[n].site + 4);
     }
-    logf_("VCTranfender 0.4 loaded, %d call sites redirected", N);
+    logf_("VCTranfender 0.6 loaded, %d call sites redirected", N);
 #endif
 }
