@@ -1,4 +1,4 @@
-// VCTranfender 0.7 - choose your car colours at Pay 'n' Spray.
+// VCTranfender 0.9 - choose your car colours at Pay 'n' Spray.
 // GTA: Vice City Android 1.09, 32-bit (armeabi-v7a) only.
 #include <mod/amlmod.h>
 #include <dlfcn.h>
@@ -15,7 +15,7 @@
 
 #include "callsite.h"
 
-MYMOD(net.vctranfender, VCTranfender, 0.7, You)
+MYMOD(net.vctranfender, VCTranfender, 0.9, You)
 
 #define LOGFILE "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtavc/mods/vctranfender_log.txt"
 static void logf_(const char* fmt, ...) {
@@ -33,6 +33,9 @@ struct Rect { float x1, y1, x2, y2; };
 struct Rgba { unsigned char r, g, b, a; };
 
 #include <math.h>
+#include "../upgrades/upgrades.h"
+#include "../upgrades/nitro.h"
+#include "../upgrades/nitro_icon.h"
 static void*       (*FindVehicle)();
 static void*       (*FindPed)();
 static bool        (*InsideGarage)(void*, Vec);
@@ -64,7 +67,8 @@ const int COUNT = 95, COLS = 10;
 const float SKY = 60.0f;                                      // metres the car is lifted
 const int COLOUR_PRICE = 150, REPAIR_PRICE = 100;
 
-enum Page { MAIN, COLOURS, REPAIR };
+enum Page { MAIN, COLOURS, REPAIR, UPGRADES };
+static int pick = -1;             // selected row on the upgrade page
 static bool isOpen, repaired;
 static void* car;
 static void* shop;               // garage running the menu
@@ -146,6 +150,9 @@ static void text(const char* str, float x, float y, float px, const Rgba& c) {
         {'I', 14,4,4,4,4,4,14},      {'L', 16,16,16,16,16,16,31}, {'M', 17,27,21,21,17,17,17},
         {'N', 17,25,21,19,17,17,17}, {'O', 14,17,17,17,17,17,14}, {'P', 30,17,17,30,16,16,16},
         {'R', 30,17,17,30,20,18,17}, {'S', 15,16,16,14,1,1,30},   {'Y', 17,17,10,4,4,4,4},
+        {'B', 30,17,17,30,17,17,30}, {'F', 31,16,16,30,16,16,16}, {'G', 14,17,16,23,17,17,15},
+        {'K', 17,18,20,24,20,18,17}, {'T', 31,4,4,4,4,4,4},       {'U', 17,17,17,17,17,17,14},
+        {'W', 17,17,17,21,21,27,17}, {'X', 17,17,10,4,10,17,17},  {'/', 1,1,2,4,8,16,16},
         {'$', 4,15,20,14,5,30,4},    {'<', 2,6,14,30,14,6,2}};
     for (; *str; str++, x += 6 * px)
         for (auto& g : G) {
@@ -179,6 +186,59 @@ static void button(bool buy) {
     centred(buy ? "$" : "<", r, radius / 8, {255, 255, 255, 255});
 }
 
+// ---- upgrade page ----
+static int levelOf(int part) { upg::Car* c = upg::find(car); return c ? c->level[part] : 0; }
+static int biasNow() { upg::Car* c = upg::find(car); return c ? c->bias : 0; }
+static Rect upgradeRow(int i) {
+    float x = W() * .03f, y = H() * (.20f + i * .11f);
+    return {x, y, x + panelW() * 1.25f, y + H() * .095f};
+}
+static void pressUpgrades(int x, int y, bool buy, bool back) {
+    if (back) { page = MAIN; return; }
+    for (int i = 0; i < upg::PARTS; i++)
+        if (hit(upgradeRow(i), x, y)) { pick = i; return; }
+    if (hit(upgradeRow(upg::PARTS), x, y)) {                    // brake bias: free setting
+        upg::Car* c = upg::take(car, nowMs());
+        c->bias = (c->bias + 1) % 3;
+        upg::apply(*c);
+        return;
+    }
+    if (!buy || pick < 0) return;
+    int level = levelOf(pick);
+    if (level >= upg::MAX_LEVEL[pick] || money() < upg::PRICE[pick][level]) return;
+    money() -= upg::PRICE[pick][level];
+    upg::Car* c = upg::take(car, nowMs());
+    c->level[pick]++;
+    upg::apply(*c);
+    logf_("upgrade part %d level %d", pick, c->level[pick]);
+}
+static void drawUpgrades(float px) {
+    const Rgba white = {255, 255, 255, 255}, shade = {0, 0, 0, 215}, grey = {130, 130, 130, 255},
+               red = {220, 60, 60, 255};
+    const char* names[upg::PARTS] = {"ENGINE STAGE", "BRAKES", "TYRES", "NITRO"};
+    char line[48];
+    for (int i = 0; i <= upg::PARTS; i++) {
+        Rect r = upgradeRow(i);
+        if (i == pick) DrawRect({r.x1 - 4, r.y1 - 4, r.x2 + 4, r.y2 + 4}, white);
+        DrawRect(r, i == pick ? Rgba{40, 40, 40, 255} : shade);
+        Rgba c = white;
+        if (i == upg::PARTS) {
+            int b = biasNow();
+            snprintf(line, sizeof(line), "BRAKE BIAS  %s", b == 1 ? "FRONT" : b == 2 ? "REAR" : "STOCK");
+        } else {
+            int level = levelOf(i);
+            if (level >= upg::MAX_LEVEL[i]) {
+                snprintf(line, sizeof(line), "%s %d/%d  MAX", names[i], level, upg::MAX_LEVEL[i]);
+                c = grey;
+            } else {
+                snprintf(line, sizeof(line), "%s %d/%d  $%d", names[i], level, upg::MAX_LEVEL[i], upg::PRICE[i][level]);
+                if (money() < upg::PRICE[i][level]) c = red;
+            }
+        }
+        centred(line, r, px, c);
+    }
+}
+
 // ---- input ----
 static void press(int x, int y) {
     bool back = hit(round_(false), x, y), buy = hit(round_(true), x, y);
@@ -186,6 +246,7 @@ static void press(int x, int y) {
         if (back) leave();
         else if (hit(row(0), x, y)) { page = COLOURS; slot = 0; }
         else if (hit(row(1), x, y) && !repaired) page = REPAIR;
+        else if (hit(row(2), x, y) && field<int>(car, KIND) == 0) { page = UPGRADES; pick = -1; }
     } else if (page == COLOURS) {
         for (int i = 0; i < COUNT; i++)
             if (hit(cell(i), x, y)) { paint(slot) = i; return; }      // preview only
@@ -198,6 +259,8 @@ static void press(int x, int y) {
             if (void* ped = FindPed()) SetWanted(ped, 0);             // new paint, no stars
             page = MAIN;
         }
+    } else if (page == UPGRADES) {
+        pressUpgrades(x, y, buy, back);
     } else {
         if (back) page = MAIN;
         else if (buy && !repaired && money() >= REPAIR_PRICE) {
@@ -233,15 +296,16 @@ static void draw() {
     const Rgba white = {255, 255, 255, 255}, black = {0, 0, 0, 255}, red = {220, 60, 60, 255},
                grey = {120, 120, 120, 255}, green = {90, 200, 90, 255}, shade = {0, 0, 0, 215};
     float px = H() * .005f, big = H() * .009f, x = W() * .03f;
-    text(page == COLOURS ? "COLORS" : page == REPAIR ? "REPAIR" : "PAY N SPRAY", x, H() * .05f, big, white);
+    text(page == COLOURS ? "COLORS" : page == REPAIR ? "REPAIR" : page == UPGRADES ? "UPGRADES" : "PAY N SPRAY", x, H() * .05f, big, white);
 
     char cash[24], price[24];
     snprintf(cash, sizeof(cash), "CASH $%d", money());
     text(cash, x, H() * .135f, px, green);
 
     if (page == MAIN) {
-        const char* names[2] = {"COLORS  $150", repaired ? "REPAIR DONE" : "REPAIR  $100"};
-        for (int i = 0; i < 2; i++) {
+        const char* names[3] = {"COLORS  $150", repaired ? "REPAIR DONE" : "REPAIR  $100", "UPGRADES"};
+        int rows = field<int>(car, KIND) == 0 ? 3 : 2;        // upgrades are for cars only
+        for (int i = 0; i < rows; i++) {
             Rect r = row(i);
             DrawRect(r, shade);
             centred(names[i], r, px, i == 1 && repaired ? grey : white);
@@ -264,7 +328,10 @@ static void draw() {
             DrawRect(r, c);
         }
     }
-    if (page != MAIN) {
+    if (page == UPGRADES) {
+        drawUpgrades(px);
+        button(true);
+    } else if (page != MAIN) {
         int cost = page == COLOURS ? COLOUR_PRICE : REPAIR_PRICE;
         bool poor = money() < cost;
         snprintf(price, sizeof(price), poor ? "NO MONEY $%d" : "PRICE $%d", cost);
@@ -316,7 +383,52 @@ static void hAfterFade() { if (!isOpen) oAfterFade(); }
 static void hHud() { if (!isOpen) oHud(); }
 static void hTouchUi(void* self) { if (!isOpen) oTouchUi(self); }
 static void (*oRender2d)();
-static void hRender2d() { oRender2d(); draw(); }
+// Nitro button, shown while driving a car that has bought it. One tap starts the boost and a
+// second tap stops it: the game only reads two fingers, so holding a third one would not work.
+static unsigned frameTime;
+static bool boosting;
+static int nitroWas[2];
+static void driveNitro() {
+    unsigned now = nowMs();
+    float seconds = (now - frameTime) / 1000.0f;
+    frameTime = now;
+    if (seconds > .1f) seconds = .1f;                 // first frame, or back from pause
+    void* v = FindVehicle();
+    upg::Car* c = v ? upg::find(v) : nullptr;
+    if (!c || !c->level[upg::NITRO]) { boosting = false; return; }
+    c->used = now;                                    // keep the car being driven
+    float d = H() * .20f;
+    Rect r = {W() * .5f - d / 2, H() * .76f, W() * .5f + d / 2, H() * .76f + d};
+    for (int i = 0; i < 2; i++) {
+        int state = FingerState(i, 0), x = 0, y = 0;
+        float pressure = 0;
+        FingerPos(i, &x, &y, &pressure);
+        bool tapped = state == 2 && nitroWas[i] != 2;
+        nitroWas[i] = state;
+        if (tapped && hit(r, x, y)) {
+            boosting = !boosting && nitro::tank > .15f;
+            logf_("nitro %s, tank %d%%", boosting ? "on" : "off", (int)(nitro::tank * 100));
+        }
+    }
+    nitro::update(v, boosting, seconds);
+    if (nitro::tank <= 0) boosting = false;
+
+    disc(r, d / 2, {0, 0, 0, 160});
+    disc(r, d * .46f, boosting ? Rgba{40, 130, 255, 230} : Rgba{70, 70, 70, 190});
+    float px = d * .82f / nitro::ICON_W;
+    float x0 = (r.x1 + r.x2 - nitro::ICON_W * px) / 2, y0 = (r.y1 + r.y2 - nitro::ICON_H * px) / 2;
+    const Rgba ink[2] = {{0, 0, 0, 255}, {255, 255, 255, 255}};
+    for (auto& run : nitro::ICON)
+        DrawRect({x0 + run[0] * px, y0 + run[1] * px, x0 + (run[0] + run[2]) * px, y0 + (run[1] + 1) * px},
+                 ink[run[3]]);
+    DrawRect({r.x1, r.y1 - d * .12f, r.x2, r.y1 - d * .05f}, {0, 0, 0, 160});       // tank gauge
+    DrawRect({r.x1, r.y1 - d * .12f, r.x1 + d * nitro::tank, r.y1 - d * .05f}, {60, 150, 255, 255});
+}
+static void hRender2d() {
+    oRender2d();
+    if (isOpen) { draw(); frameTime = nowMs(); }
+    else driveNitro();
+}
 
 template <class T> static bool load(void* lib, T& out, const char* name) {
     out = (T)dlsym(lib, name);
@@ -395,6 +507,7 @@ extern "C" void OnModLoad() {
     ok &= load(lib, afterFade2,   "_Z22Render2dStuffAfterFadev");
     ok &= load(lib, hud,          "_ZN4CHud4DrawEv");
     ok &= load(lib, touchUi,      "_ZN11Touchscreen6RenderEv");
+    ok &= load(lib, upg::initGears, "_ZN13cTransmission14InitGearRatiosEv");
     if (!ok) return;                 // wrong game version: change nothing
 
     oGarageUpdate = (void (*)(void*))update;
@@ -426,6 +539,6 @@ extern "C" void OnModLoad() {
         memcpy((void*)patches[n].site, patches[n].code, 4);
         __builtin___clear_cache((char*)patches[n].site, (char*)patches[n].site + 4);
     }
-    logf_("VCTranfender 0.7 loaded, %d call sites redirected", N);
+    logf_("VCTranfender 0.9 loaded, %d call sites redirected", N);
 #endif
 }
