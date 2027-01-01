@@ -5,6 +5,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Unzip source
+        run: |
+          test -f VCTranfender_source.zip || { echo "::error::VCTranfender_source.zip not found on the first page of the repo"; ls; exit 1; }
+          rm -rf src upgrades tests jni
+          unzip -o VCTranfender_source.zip
+          find src upgrades tests -type f
       - name: Test
         run: g++ -std=c++17 tests/test.cpp -o /tmp/test && /tmp/test
       - name: Prepare
